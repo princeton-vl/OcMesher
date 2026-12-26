@@ -78,11 +78,19 @@ extern "C" {
         params::coarse_count = coarse_count;
         params::memory_limit_mb = memory_limit_mb;
         params::n_elements = n_elements;
+        params::cam_ang.resize(n_cams);
+        for (int k = 0; k < n_cams; k++) {
+            T *current_cam = cams + k * (12 + 9 + 2);
+            T W = current_cam[22];
+            T pix_ang = atan(W / 2 / current_cam[12]) * 2 / W;
+            params::cam_ang[k] = pix_ang * pixels_per_cube;
+        }
         node root;
         mark_leaf_node(root);
         memset(root.c.coords, 0, 3 * sizeof(int));
         root.c.L = 0;
         nodes.clear();
+        nodes.reserve(coarse_count + 8);
         nodes.push_back(root);
         nodes_heap = std::priority_queue<pair<T, int> >();
         nodes_heap.push(mp(projected_size(root.c), 0));

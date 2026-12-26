@@ -72,40 +72,89 @@ namespace params {
     int n_cams, memory_limit_mb, coarse_count, n_elements;
     T *center, *cams;
     T size, pixels_per_cube, occ_scale, min_dist;
+    vector<T> cam_ang;
+}
+
+inline int ctz_u32(unsigned int x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(x);
+#else
+    int n = 0;
+    while ((x & 1u) == 0u) {
+        x >>= 1;
+        ++n;
+    }
+    return n;
+#endif
 }
 
 void enumerate_vertices(vertex *v, node n) {
     assert(leaf_node(n));
-    int s=grid_node_level(n), ss = 1<<s;
-    for (int i = 0; i <= ss; i++)
-    for (int j = 0; j <= ss; j++)
-    for (int k = 0; k <= ss; k++) {
-        int vid = i+(ss+1)*j+(ss+1)*(ss+1)*k;
-        for (int p = 0; p < 3; p++) v[vid].coords[p] = n.c.coords[p]*ss + (p==0?i:(p==1?j:k));
-        v[vid].L = n.c.L + s;
-        for (;;) {
-            if (v[vid].L == 0) break;
-            bool flag = 1;
-            for (int p = 0; p < 3; p++)
-                if (v[vid].coords[p]&1 != 0) {
-                    flag = 0;
-                    break;
+    const int s = grid_node_level(n), ss = 1 << s;
+    const int base0 = n.c.coords[0] << s;
+    const int base1 = n.c.coords[1] << s;
+    const int base2 = n.c.coords[2] << s;
+    const int baseL = n.c.L + s;
+    int vid = 0;
+    if (baseL < 31) {
+        const unsigned int level_bit = 1u << baseL;
+        for (int k = 0; k <= ss; k++) {
+            const int c2 = base2 + k;
+            for (int j = 0; j <= ss; j++) {
+                const int c1 = base1 + j;
+                const unsigned int mask12 = static_cast<unsigned int>(c1) | static_cast<unsigned int>(c2) | level_bit;
+                for (int i = 0; i <= ss; i++) {
+                    const int c0 = base0 + i;
+                    const int shift = ctz_u32(static_cast<unsigned int>(c0) | mask12);
+                    v[vid].coords[0] = c0 >> shift;
+                    v[vid].coords[1] = c1 >> shift;
+                    v[vid].coords[2] = c2 >> shift;
+                    v[vid].L = baseL - shift;
+                    ++vid;
                 }
-            if (!flag) break;
-            for (int p = 0; p < 3; p++) v[vid].coords[p] >>= 1;
-            v[vid].L--;
+            }
+        }
+    } else {
+        for (int k = 0; k <= ss; k++) {
+            const int c2 = base2 + k;
+            for (int j = 0; j <= ss; j++) {
+                const int c1 = base1 + j;
+                const unsigned int mask12 = static_cast<unsigned int>(c1) | static_cast<unsigned int>(c2);
+                for (int i = 0; i <= ss; i++) {
+                    const int c0 = base0 + i;
+                    const unsigned int mask = static_cast<unsigned int>(c0) | mask12;
+                    if (mask == 0u) {
+                        v[vid].coords[0] = 0;
+                        v[vid].coords[1] = 0;
+                        v[vid].coords[2] = 0;
+                        v[vid].L = 0;
+                    } else {
+                        const int tz = ctz_u32(mask);
+                        const int shift = tz < baseL ? tz : baseL;
+                        v[vid].coords[0] = c0 >> shift;
+                        v[vid].coords[1] = c1 >> shift;
+                        v[vid].coords[2] = c2 >> shift;
+                        v[vid].L = baseL - shift;
+                    }
+                    ++vid;
+                }
+            }
         }
     }
 }
 
 void compute_coords(T *coords, int *icoords, int L) {
+    const T inv_pow = T(1) / (1 << L);
+    const T half_size = params::size / 2;
     for (int j = 0; j < 3; j++)
-        coords[j] = params::center[j] - params::size / 2 + params::size * icoords[j] / (1 << L);
+        coords[j] = params::center[j] - half_size + (params::size * icoords[j]) * inv_pow;
 }
 
 void compute_center(T *coords, cube v) {
+    const T inv_pow = T(1) / (1 << v.L);
+    const T half_size = params::size / 2;
     for (int j = 0; j < 3; j++)
-        coords[j] = params::center[j] - params::size / 2 + params::size * (v.coords[j] + 0.5) / (1 << v.L);
+        coords[j] = params::center[j] - half_size + (params::size * (v.coords[j] + 0.5)) * inv_pow;
 }
 
 void projected_coords(cube c, int k, T *icoords, T *r) {
@@ -135,21 +184,38 @@ void projected_coords(cube c, int k, T *icoords, T *r) {
     }
 }
 
-T projected_size(cube c, int k) {
+inline T camera_angle(int k) {
     using namespace params;
+    if (static_cast<size_t>(k) < cam_ang.size()) {
+        return cam_ang[k];
+    }
     T *current_cam = cams + k * (12 + 9 + 2);
-    T r;
-    projected_coords(c, k, NULL, &r);
     T W = current_cam[22];
     T pix_ang = atan(W / 2 / current_cam[12]) * 2 / W;
-    T ang = pix_ang * pixels_per_cube;
-    return size / (1 << c.L) / r / ang;
+    return pix_ang * pixels_per_cube;
+}
+
+T projected_size(cube c, int k) {
+    using namespace params;
+    T r;
+    projected_coords(c, k, NULL, &r);
+    return size / (1 << c.L) / r / camera_angle(k);
 }
 
 T projected_size(cube c) {
+    using namespace params;
+    T Pw[3];
+    compute_center(Pw, c);
+    const T cell_size = size / (1 << c.L);
     T max_size = 0;
-    for (int k = 0; k < params::n_cams; k++) {
-        T size_k = projected_size(c, k);
+    for (int k = 0; k < n_cams; k++) {
+        const T *current_cam = cams + k * (12 + 9 + 2);
+        const T pc0 = ((current_cam[3] + Pw[0] * current_cam[0]) + Pw[1] * current_cam[1]) + Pw[2] * current_cam[2];
+        const T pc1 = ((current_cam[7] + Pw[0] * current_cam[4]) + Pw[1] * current_cam[5]) + Pw[2] * current_cam[6];
+        const T pc2 = ((current_cam[11] + Pw[0] * current_cam[8]) + Pw[1] * current_cam[9]) + Pw[2] * current_cam[10];
+        T r = sqrt(pc0 * pc0 + pc1 * pc1 + pc2 * pc2);
+        r = max(r, min_dist);
+        const T size_k = cell_size / r / camera_angle(k);
         max_size = max(max_size, size_k);
     }
     return max_size;
@@ -317,19 +383,14 @@ void find_edges(node n, map<key_cube, int> &vertices, sdfT *sdf, vector<vector<k
 }
 
 int compute_boundary(cube c, cube bound) {
-    int b[3][2];
-    for (int i = 0; i < 3; i++)
-    for (int p = 0; p < 2; p++) {
-        b[i][p] = c.coords[i] + p == (bound.coords[i]+p) << (c.L-bound.L);
-    }
-    int instance=0;
-    for (int i = 0; i < 8; i++) {
-        for (int j = 0; j < 3; j++)
-            if (b[j][(i>>j)&1]) {
-                instance |= 1 << i;
-                break;
-            }
-    }
+    const int dl = c.L - bound.L;
+    int instance = 0;
+    if (c.coords[0]     == (bound.coords[0]    ) << dl) instance |= 0x55;
+    if (c.coords[0] + 1 == (bound.coords[0] + 1) << dl) instance |= 0xAA;
+    if (c.coords[1]     == (bound.coords[1]    ) << dl) instance |= 0x33;
+    if (c.coords[1] + 1 == (bound.coords[1] + 1) << dl) instance |= 0xCC;
+    if (c.coords[2]     == (bound.coords[2]    ) << dl) instance |= 0x0F;
+    if (c.coords[2] + 1 == (bound.coords[2] + 1) << dl) instance |= 0xF0;
     return instance;
 }
 
@@ -346,40 +407,26 @@ inline T det(T matrix[3][3]) {
     return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
 }
 
+inline T det3(T a, T b, T c, T d, T e, T f, T g, T h, T i) {
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+}
+
 bool tri_seg_intersect(T *t1, T *t2, T *t3, T *s1, T *s2) {
     // note (t1,t3) of the tri is allowed to intersect
-    T m[3][3];
-    for (int i = 0; i < 3; i++) {
-        m[0][i] = t1[i] - s1[i];
-        m[1][i] = t2[i] - s1[i];
-        m[2][i] = t3[i] - s1[i];
-    }
-    T det1 = det(m);
-    for (int i = 0; i < 3; i++) {
-        m[0][i] = t1[i] - s2[i];
-        m[1][i] = t2[i] - s2[i];
-        m[2][i] = t3[i] - s2[i];
-    }
-    T det2 = det(m);
+    const T u0 = t1[0] - s1[0], u1 = t1[1] - s1[1], u2 = t1[2] - s1[2];
+    const T v0 = t2[0] - s1[0], v1 = t2[1] - s1[1], v2 = t2[2] - s1[2];
+    const T w0 = t3[0] - s1[0], w1 = t3[1] - s1[1], w2 = t3[2] - s1[2];
+    T det1 = det3(u0, u1, u2, v0, v1, v2, w0, w1, w2);
+    T det2 = det3(t1[0] - s2[0], t1[1] - s2[1], t1[2] - s2[2],
+                  t2[0] - s2[0], t2[1] - s2[1], t2[2] - s2[2],
+                  t3[0] - s2[0], t3[1] - s2[1], t3[2] - s2[2]);
     if (!(det1 > 0 && det2 < 0 || det1 < 0 && det2 > 0)) return 0;
 
-    for (int i = 0; i < 3; i++) {
-        m[0][i] = t1[i] - s1[i];
-        m[1][i] = t2[i] - s1[i];
-        m[2][i] = s2[i] - s1[i];
-    }
-    det1 = det(m);
-    for (int i = 0; i < 3; i++) {
-        m[0][i] = t2[i] - s1[i];
-        m[1][i] = t3[i] - s1[i];
-    }
-    det2 = det(m);
+    const T d0 = s2[0] - s1[0], d1 = s2[1] - s1[1], d2 = s2[2] - s1[2];
+    det1 = det3(u0, u1, u2, v0, v1, v2, d0, d1, d2);
+    det2 = det3(v0, v1, v2, w0, w1, w2, d0, d1, d2);
     if (!(det1 > 0 && det2 > 0 || det1 < 0 && det2 < 0)) return 0;
-    for (int i = 0; i < 3; i++) {
-        m[0][i] = t3[i] - s1[i];
-        m[1][i] = t1[i] - s1[i];
-    }
-    det1 = det(m);
+    det1 = det3(w0, w1, w2, u0, u1, u2, d0, d1, d2);
     if (!(det1 >= 0 && det2 > 0 || det1 <= 0 && det2 < 0)) return 0;
     return 1;
 }
